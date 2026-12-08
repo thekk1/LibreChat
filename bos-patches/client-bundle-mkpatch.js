@@ -6,6 +6,8 @@
 // - markdown: Links in Markdown-Artefakten in einem neuen Tab; ohne target oeffnet der Klick im iframe der Vorschau.
 // - ToolMermaidArtifact (MarkdownImage): ![Name](/images/....mp4) als Videospieler statt <img>, fuer Videos, die
 //   tool-files in die Antwort setzt.
+//   Dazu oeffnet eine .svg aus der Codeausfuehrung als Artefakt in der Vorschau (Typ image/svg+xml, den es
+//   fuer Artefakte des Modells schon gibt) statt nur als Download-Karte.
 //   Bilder und Videos von einem anderen Server als LibreChat laedt erst ein Klick auf einen Platzhalter
 //   ("Bild von <Host> laden"): sonst holt der Browser sie beim Anzeigen der Antwort, und eine Adresse mit
 //   Daten aus dem Chat, die eine Webseite dem Modell untergeschoben hat, ginge ohne Klick hinaus.
@@ -21,7 +23,7 @@ const fs = require('fs');
 const zlib = require('zlib');
 const dist = '/app/client/dist';
 const out = process.argv[2];
-const REVISION = 'bos-13';
+const REVISION = 'bos-14';
 
 const swap = (text, from, to, count = 1) => {
   const found = text.split(from).length - 1;
@@ -74,7 +76,11 @@ const chunks = {
   'markdown.jXG8lNzH.js': (js) => swap(js,
     '}\\`);\n}\n<\\/script>',
     '}\\`);\ndocument.getElementById(\'content\').querySelectorAll(\'a\').forEach(function(a){a.target=\'_blank\';a.rel=\'noopener noreferrer\'});\n}\n<\\/script>'),
-  'ToolMermaidArtifact.D2tE9Aqa.js': (js) => swap(swap(js,
+  'ToolMermaidArtifact.D2tE9Aqa.js': (js) => swap(swap(swap(swap(js,
+    'PRESENTATION:`application/vnd.librechat.presentation-preview`},Rl=new Set(Object.values(K))',
+    'PRESENTATION:`application/vnd.librechat.presentation-preview`,SVG:`image/svg+xml`},Rl=new Set(Object.values(K))'),
+    'pptx:K.PRESENTATION,potx:K.PRESENTATION};',
+    'pptx:K.PRESENTATION,potx:K.PRESENTATION,svg:K.SVG};'),
     'var yL=(0,q.memo)(function({src:e,alt:t,title:n,className:r,style:i}){',
     'function bosExternal(s){if(!s||/^(data|blob):/i.test(s))return!1;try{let u=new URL(s,location.href);return/^https?:$/.test(u.protocol)&&u.origin!==location.origin}catch{return!1}}'
       + 'var bosExtImg=(0,q.memo)(function({src:e,alt:t,title:n,className:r,style:i}){let[a,o]=(0,q.useState)(!1),h=new URL(e,location.href).host,v=' + VIDEO + '.test(e);'
