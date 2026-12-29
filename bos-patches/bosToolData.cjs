@@ -191,10 +191,17 @@ function fieldRows(bodies) {
 	const shape = Object.keys(rows[0]).join("\n");
 	return rows.every((row) => Object.keys(row).join("\n") === shape) ? rows : null;
 }
+/** Ausschnitt eines laengeren Textes ohne Kennungen, etwa gleiche Zeilen "[WARNING] ..." aus einem Build-Log:
+ *  Die Folge deckt weniger als die Haelfte der Zeilen, und die ersten Woerter wiederholen sich. Als Menge hielte
+ *  der Hauptagent sie fuer den ganzen Text. */
+function isExcerpt(rows, lineCount) {
+	return rows.length < lineCount * .5 && new Set(rows.map((row) => row.id)).size < rows.length * .5;
+}
 /** Textergebnisse: Folgen gleich aufgebauter Zeilen, etwa "- #123: ..." von Trac oder eine Tabelle aus Code. */
 function textLists(text) {
 	const found = [];
 	const lines = text.split("\n");
+	const lineCount = lines.filter((line) => line.trim() !== "").length;
 	let run = [];
 	let runStart = 0;
 	let signature = null;
@@ -205,10 +212,9 @@ function textLists(text) {
 		else if (run.length >= MIN_ROWS) {
 			const bodies = run.map((line) => line.replace(/^\s*([-*•]|\d+[.)]|\|)\s+/, "").trim());
 			const fields = fieldRows(bodies);
-			found.push(fields ? { field: "lines", rows: fields, hidden: ["url"] } : {
-				field: "lines",
-				rows: bodies.map((body) => ({ id: body.split(/\s+/)[0].replace(/^[#"'`]+|[:,;"'`]+$/g, ""), line: body }))
-			});
+			const rows = fields ?? bodies.map((body) => ({ id: body.split(/\s+/)[0].replace(/^[#"'`]+|[:,;"'`]+$/g, ""), line: body }));
+			if (fields) found.push({ field: "lines", rows, hidden: ["url"] });
+			else if (!isExcerpt(rows, lineCount)) found.push({ field: "lines", rows });
 		}
 		run = [];
 	};
