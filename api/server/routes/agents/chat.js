@@ -35,6 +35,7 @@ const { initializeClient } = require('~/server/services/Endpoints/agents');
 const backgroundSignIn = require('~/server/services/BackgroundSignIn');
 const { runSignIn } = require('~/server/services/Agents/host');
 const guardSubagentThreadTurn = require('~/server/middleware/validate/subagentThreadTurn');
+const renewConvoRetention = require('~/server/middleware/validate/renewConvoRetention');
 const AgentController = require('~/server/controllers/agents/request');
 const ResumeController = require('~/server/controllers/agents/resume');
 const addTitle = require('~/server/services/Endpoints/agents/title');
@@ -146,8 +147,8 @@ router.post(
  * @param {express.Response} res - The response object, used to send back a response.
  * @returns {void}
  */
-router.post('/fixed/dispatch', checkImageArea, controller);
-router.post('/', checkImageArea, controller);
+router.post('/fixed/dispatch', checkImageArea, renewConvoRetention, controller);
+router.post('/', checkImageArea, renewConvoRetention, controller);
 
 /**
  * @route POST /:endpoint (ephemeral agents)
@@ -157,6 +158,6 @@ router.post('/', checkImageArea, controller);
  * @param {express.Response} res - The response object, used to send back a response.
  * @returns {void}
  */
-router.post('/:endpoint', checkImageArea, controller);
+router.post('/:endpoint', checkImageArea, renewConvoRetention, controller);
 
 module.exports = router;

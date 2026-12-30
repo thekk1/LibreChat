@@ -46,6 +46,8 @@ export interface AgentToolLoad
     | 'secret_tools'
     | 'repositoryInstructions'
   > & { id: string };
+  /** BOS patch (subagent-oauth): set when the tools are loaded for a subagent. */
+  skipMCPOAuthWait?: boolean;
 }
 
 /** What the caller may use in a run, read once for all of its agents. */
@@ -131,6 +133,9 @@ export interface PreparedAgentRun<TTurn extends RunTurn = RunTurn>
   hasHandoffs: boolean;
 }
 
+const hasSubagentResult = (error: unknown): boolean =>
+  error instanceof Error && 'bosSubagentResult' in error;
+
 /** An agent's tool loader. It throws only what the run must stop for, and logs the rest. */
 export function createToolLoader(
   signal: AbortSignal,
@@ -175,6 +180,10 @@ export function createToolLoader(
         accessibleMcpServerNames,
       });
     } catch (error) {
+      /** BOS patch (mcp-credentials): the subagent ends with this result before its first model call. */
+      if (hasSubagentResult(error)) {
+        throw error;
+      }
       if (isFatalAgentInitializationError(error, { signal }) || isContentFilterError(error)) {
         throw error;
       }

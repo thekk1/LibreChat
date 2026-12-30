@@ -1319,7 +1319,26 @@ const createMeiliMongooseModel = ({
       params: SearchParams,
       populate: boolean,
     ): Promise<SearchResponse<MeiliIndexable, Record<string, unknown>>> {
-      const data = await index.search(q, params);
+      // Meilisearch splits "10.49.8.1" into the words 10, 49, 8 and 1 and, with its default strategy,
+      // drops words until something matches; almost every chat was a hit. A term with a separator
+      // inside becomes a phrase, and every term has to match. Only the visible text is searched:
+      // the chat title, the user's message and the answer text, not thoughts, tool calls, tool
+      // results or subagents (searchableAttributes of the index; naming them per search fails while no
+      // document has the field yet).
+      const query =
+        typeof q === 'string'
+          ? q.replace(/"[^"]*"|\S+/g, (term) => {
+              if (term.startsWith('"')) {
+                return term;
+              }
+              const core = term.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+              return /[^\p{L}\p{N}]/u.test(core) ? `"${core.replace(/"/g, '')}"` : term;
+            })
+          : q;
+      const data = await index.search(query, {
+        matchingStrategy: 'all',
+        ...params,
+      });
 
       if (populate) {
         const query: Record<string, unknown> = {};
@@ -1630,8 +1649,17 @@ export default function mongoMeili(schema: Schema, options: MongoMeiliOptions): 
     try {
       const settings = await index.getSettings();
       const fields = settings.filterableAttributes ?? [];
-      if (!fields.includes('user')) {
-        await index.updateSettings({ filterableAttributes: [...fields, 'user'] });
+      // Only the fields meiliSearch searches on are searchable. With every field searchable,
+      // Meilisearch also indexed tool results and subagents.
+      const searchable = indexName === 'messages' ? ['text', 'content.text'] : ['title'];
+      const update = {
+        ...(!fields.includes('user') && { filterableAttributes: [...fields, 'user'] }),
+        ...(JSON.stringify(settings.searchableAttributes) !== JSON.stringify(searchable) && {
+          searchableAttributes: searchable,
+        }),
+      };
+      if (Object.keys(update).length > 0) {
+        await index.updateSettings(update);
       }
     } catch (settingsError) {
       logger.error(`[mongoMeili] Error updating index settings for ${indexName}:`, settingsError);

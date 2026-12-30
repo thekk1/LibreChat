@@ -5191,7 +5191,10 @@ describe('Agent Controllers - Mass Assignment Protection', () => {
 
         expect(listSpy).toHaveBeenCalledTimes(1);
         expect(listSpy).toHaveBeenCalledWith(
-          expect.objectContaining({ includeSkillConfig: true, otherParams: {} }),
+          expect.objectContaining({
+            includeSkillConfig: true,
+            otherParams: { category: { $ne: 'system' } },
+          }),
         );
         expect(refreshAgentS3AvatarUrl).not.toHaveBeenCalled();
         const responseData = mockRes.json.mock.calls[0][0];

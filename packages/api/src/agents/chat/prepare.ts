@@ -620,7 +620,11 @@ export async function prepareChatRun(run: ChatRun, deps: ChatRunDeps): Promise<P
       ...deps.subagents,
       initializeAgent: deps.initializeAgent,
       validateAgentModel: deps.validateAgentModel,
-      loadTools: (toolSignal) => createToolLoader(toolSignal, deps.loadAgentTools),
+      /** BOS patch (subagent-oauth): tells the tool loader that it loads for a subagent. */
+      loadTools: (toolSignal) =>
+        createToolLoader(toolSignal, (load) =>
+          deps.loadAgentTools({ ...load, skipMCPOAuthWait: true }),
+        ),
     },
   );
 

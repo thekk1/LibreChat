@@ -152,6 +152,7 @@ const AGENT_EVENT_ACTOR_RECEIPT_RETENTION_MS = 90 * 24 * 60 * 60_000;
 const MAX_AGENT_EVENT_ACTOR_SUSPENSION_BYTES = 64 * 1_024;
 /** MeiliSearch's default `pagination.maxTotalHits` ceiling. */
 const MEILI_SEARCH_LIMIT = 1000;
+const RETENTION_RENEWAL_INTERVAL_MS = 60 * 60_000;
 /** Ceiling for a single conversation page; the sidebar's largest request is 100. */
 const MAX_CONVO_PAGE_SIZE = 100;
 const DEFAULT_CONVO_PAGE_SIZE = 25;
@@ -527,6 +528,16 @@ export interface ConversationMethods extends ReturnType<typeof createChatPublica
     mode: CodeApprovalMode,
     since: number,
   ): Promise<boolean>;
+  /**
+   * Moves a chat's retention deadline to one retention period from now, with the messages, tool
+   * calls, shared links and subagent threads that carry the same deadline. Returns the new
+   * deadline, or `null` when the switch is off or the chat is temporary, expired, or renewed
+   * within the last hour.
+   */
+  renewConversationRetention(
+    ctx: { userId: string; interfaceConfig?: AppConfig['interfaceConfig'] },
+    conversationId: string,
+  ): Promise<Date | null>;
   setConvoPinned(
     user: string,
     conversationId: string,
@@ -2725,6 +2736,110 @@ export function createConversationMethods(
     }
   }
 
+  /** The messages these chats show when they open: the newest one at every fork. */
+  async function findShownMessageIds(user: string, chatIds: string[]): Promise<Set<string>> {
+    type BranchRow = Pick<IMessage, 'messageId' | 'parentMessageId' | 'conversationId'>;
+    const shownIds = new Set<string>();
+    const conversationIds = [...new Set(chatIds)];
+    if (conversationIds.length === 0) {
+      return shownIds;
+    }
+    const rows = (await (mongoose.models.Message as Model<IMessage>)
+      .find(
+        { user, conversationId: { $in: conversationIds } },
+        { _id: 0, messageId: 1, parentMessageId: 1, conversationId: 1, createdAt: 1 },
+      )
+      .sort({ createdAt: 1 })
+      .lean()) as BranchRow[];
+    const rowsByConversation = new Map<string, BranchRow[]>();
+    for (const row of rows) {
+      const list = rowsByConversation.get(row.conversationId) ?? [];
+      list.push(row);
+      rowsByConversation.set(row.conversationId, list);
+    }
+    for (const list of rowsByConversation.values()) {
+      const ids = new Set(list.map((row) => row.messageId));
+      const children = new Map<string | null, BranchRow[]>();
+      for (const row of list) {
+        const parent =
+          row.parentMessageId && ids.has(row.parentMessageId) ? row.parentMessageId : null;
+        children.set(parent, [...(children.get(parent) ?? []), row]);
+      }
+      for (let level = children.get(null); level?.length; ) {
+        const shown = level[level.length - 1];
+        shownIds.add(shown.messageId);
+        level = children.get(shown.messageId);
+      }
+    }
+    return shownIds;
+  }
+
+  async function renewConversationRetention(
+    { userId, interfaceConfig }: { userId: string; interfaceConfig?: AppConfig['interfaceConfig'] },
+    conversationId: string,
+  ): Promise<Date | null> {
+    if (
+      !userId ||
+      !interfaceConfig?.renewRetentionOnActivity ||
+      interfaceConfig.retentionMode !== RetentionMode.ALL ||
+      interfaceConfig.generalChatRetention === undefined
+    ) {
+      return null;
+    }
+    const Conversation = mongoose.models.Conversation as Model<IConversation>;
+    const expiredAt = createChatExpirationDate(interfaceConfig, false);
+    const renewable = {
+      user: userId,
+      conversationId,
+      isTemporary: { $ne: true },
+      agentEventBinding: { $exists: false },
+      $or: [
+        { expiredAt: null },
+        {
+          expiredAt: {
+            $gt: new Date(),
+            /** Every message of the chat is rewritten, so one write an hour is enough. */
+            $lt: new Date(expiredAt.getTime() - RETENTION_RENEWAL_INTERVAL_MS),
+          },
+        },
+      ],
+    };
+    const stored = await Conversation.findOne(renewable, '_id').lean();
+    if (stored == null) {
+      return null;
+    }
+    const threads = await Conversation.find(
+      { user: userId, 'subagentThread.rootConversationId': conversationId },
+      'conversationId',
+    ).lean();
+    const conversationIds = [conversationId, ...threads.map((thread) => thread.conversationId)];
+    const inChat = { user: userId, conversationId: { $in: conversationIds } };
+    const update = { $set: { expiredAt, isTemporary: false } };
+    /** The chat itself goes last: a failed write leaves it due, so the next turn retries. */
+    await Promise.all([
+      mongoose.models.Message.updateMany({ ...inChat, isTemporary: { $ne: true } }, update, {
+        timestamps: false,
+      }),
+      mongoose.models.ToolCall.updateMany(
+        { ...inChat, expiredAt: { $ne: null } },
+        { $set: { expiredAt } },
+        { timestamps: false },
+      ),
+      mongoose.models.SharedLink.updateMany(
+        { ...inChat, expiredAt: { $ne: null } },
+        { $set: { expiredAt } },
+        { timestamps: false },
+      ),
+      Conversation.updateMany(
+        { user: userId, 'subagentThread.rootConversationId': conversationId },
+        update,
+        { timestamps: false },
+      ),
+    ]);
+    await Conversation.updateOne({ _id: stored._id }, update, { timestamps: false });
+    return expiredAt;
+  }
+
   /**
    * Searches for a conversation by conversationId and returns associated file ids.
    * With `user`, none for a conversation that is not theirs.
@@ -4706,11 +4821,19 @@ export function createConversationMethods(
               .select('messageId conversationId privacyRevision finish_reason -_id')
               .read('primary')
               .lean();
-            for (const row of messages) {
-              if (
-                pairs.get(row.messageId)?.has(row.conversationId) &&
-                allowsLegacyProjection(row)
-              ) {
+            const hits = messages.filter(
+              (row) =>
+                pairs.get(row.messageId)?.has(row.conversationId) && allowsLegacyProjection(row),
+            );
+            // Only count messages of the version a chat shows when it opens: at every fork the client
+            // shows the newest message (siblingIdx 0). A hit in a replaced version found the chat
+            // although the term was nowhere to be seen in it.
+            const visibleMessageIds = await findShownMessageIds(
+              user,
+              hits.map((row) => row.conversationId),
+            );
+            for (const row of hits) {
+              if (visibleMessageIds.has(row.messageId)) {
                 matchingIds.add(row.conversationId);
               }
             }
@@ -5893,6 +6016,7 @@ export function createConversationMethods(
     listActiveSubagentThreadLeases,
     getConvoOwnership,
     getConvoRetention,
+    renewConversationRetention,
     getConvoTitle,
     markConvoSeen,
     markConvoUnread,
