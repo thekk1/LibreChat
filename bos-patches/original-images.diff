@@ -1,0 +1,206 @@
+--- a/api/server/services/Files/Local/images.js
++++ b/api/server/services/Files/Local/images.js
+@@ -33,10 +33,36 @@ const { updateUser, updateFile } = require('~/models');
+  *            - width: The width of the converted image.
+  *            - height: The height of the converted image.
+  */
++/** BOS: Formate, die der Browser anzeigt, bleiben im Original; nur HEIC/HEIF wandelt LibreChat um. */
++const BOS_ORIGINAL_FORMATS = { png: 'image/png', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
++
++/** BOS: Abmessungen und Typ des unveraenderten Bildes, oder null, wenn es umgewandelt werden muss. */
++async function bosOriginalImageInfo(buffer) {
++  const meta = await sharp(buffer).metadata();
++  const type = BOS_ORIGINAL_FORMATS[meta.format];
++  if (!type || !meta.width || !meta.height) {
++    return null;
++  }
++  const swap = (meta.orientation ?? 1) >= 5;
++  return { type, width: swap ? meta.height : meta.width, height: swap ? meta.width : meta.height };
++}
++
+ async function uploadLocalImage({ req, file, file_id, endpoint, resolution = 'high' }) {
+   const appConfig = req.config;
+   const inputFilePath = file.path;
+   const inputBuffer = await fs.promises.readFile(inputFilePath);
++
++  /* BOS: Original speichern statt verkleinert und neu kodiert. Fuer das Modell verkleinert
++   * encodeAndFormatImages (packages/api) beim Senden. */
++  const original = await bosOriginalImageInfo(inputBuffer).catch(() => null);
++  if (original) {
++    const userDir = path.join(appConfig.paths.imageOutput, req.user.id);
++    await fs.promises.mkdir(userDir, { recursive: true });
++    const fileName = `${file_id}__${path.basename(inputFilePath)}`;
++    await fs.promises.writeFile(path.join(userDir, fileName), inputBuffer);
++    const filepath = path.posix.join('/', 'images', req.user.id, fileName);
++    return { filepath, bytes: inputBuffer.length, width: original.width, height: original.height, type: original.type };
++  }
+   const {
+     buffer: resizedBuffer,
+     width,
+@@ -150,4 +176,4 @@ async function processLocalAvatar({ buffer, userId, manual, agentId }) {
+   return url;
+ }
+ 
+-module.exports = { uploadLocalImage, encodeImage, prepareImagesLocal, processLocalAvatar };
++module.exports = { bosOriginalImageInfo, uploadLocalImage, encodeImage, prepareImagesLocal, processLocalAvatar };
+--- a/api/server/services/Files/process.js
++++ b/api/server/services/Files/process.js
+@@ -474,12 +474,15 @@ const processImageFile = async ({ req, res, metadata, returnFile = false, sseStr
+     sttConfigured: isSpeechProviderConfigured(appConfig?.speech?.stt),
+   });
+ 
+-  const { filepath, bytes, width, height, storageKey, storageRegion } = await handleImageUpload({
+-    req,
+-    file,
+-    file_id,
+-    endpoint,
+-  });
++  const { filepath, bytes, width, height, storageKey, storageRegion, type: bosStoredType } =
++    await handleImageUpload({
++      req,
++      file,
++      file_id,
++      endpoint,
++    });
++  /* BOS: uploadLocalImage behaelt das Original; der Typ beschreibt die gespeicherten Bytes. */
++  const storedType = bosStoredType ?? `image/${appConfig.imageOutputType}`;
+   const storageMetadata = getStorageMetadata({ filepath, source, storageKey, storageRegion });
+   /* The object is stored before its record exists, so a failure past this point has to remove
+    * it, or no retention or erasure pass can ever find it. */
+@@ -505,7 +508,7 @@ const processImageFile = async ({ req, res, metadata, returnFile = false, sseStr
+     filename: file.originalname,
+     context: FileContext.message_attachment,
+     source,
+-    type: `image/${appConfig.imageOutputType}`,
++    type: storedType,
+     ...retentionExpiry,
+     width,
+     height,
+@@ -516,7 +519,7 @@ const processImageFile = async ({ req, res, metadata, returnFile = false, sseStr
+     metadata: {
+       destinationChosen:
+         endpointConfig?.legacyFileUploadUX === true || metadata.tool_resource != null,
+-      ...(`image/${appConfig.imageOutputType}` !== file.mimetype
++      ...(storedType !== file.mimetype
+         ? { routingMimeType: file.mimetype }
+         : {}),
+     },
+--- a/packages/api/dist/index.cjs
++++ b/packages/api/dist/index.cjs
+@@ -108808,6 +108808,34 @@ function createRunArtifactPublisher({ claimRunArtifactFile, publishRunArtifactFi
+ //#endregion
+ //#region src/files/code/process.ts
+ /** Persists ordinary outputs or explicit publications, returning owned preview work separately. */
++/** BOS: Bilder aus der Codeausfuehrung unveraendert ablegen. Gibt null zurueck, wenn der Browser das
++*  Format nicht anzeigt (dann wandelt convertImage um). Abmessungen nach EXIF-Ausrichtung. */
++async function bosSaveOriginalImage(req, buffer, fileName, getStrategyFunctions, getStorageMetadata) {
++	const { bosOriginalImageInfo } = require("/app/api/server/services/Files/Local/images.js");
++	const info = await bosOriginalImageInfo(buffer).catch(() => null);
++	if (!info) return null;
++	const appConfig = req.config;
++	const { saveBuffer } = getStrategyFunctions(appConfig.fileStrategy);
++	if (!saveBuffer) return null;
++	const filepath = await saveBuffer({
++		userId: req.user.id,
++		buffer,
++		fileName,
++		tenantId: req.user.tenantId
++	});
++	return {
++		filepath,
++		...getStorageMetadata({
++			filepath,
++			source: appConfig.fileStrategy
++		}),
++		bytes: buffer.length,
++		width: info.width,
++		height: info.height,
++		type: info.type,
++		sha256: (0, node_crypto.createHash)("sha256").update(buffer).digest("hex")
++	};
++}
+ async function processCodeOutput({ req, getExpiry, id, name, toolCallId, conversationId, messageId, session_id, agentId, freshClaimAfter, codeApiBaseUrl, executionProfile = "default", executionRouteKey = executionProfile, bridgeWorkerId, preparedBuffer, downloadFallback, publication }, { getCodeOutputFileSettings, downloadCodeOutputBuffer, createDownloadFallback, convertImage, getStrategyFunctions, determineFileType, claimCodeFile, fileStorage, finalizePreview, hasOfficeHtmlPath, sanitizeArtifactPath, flattenArtifactPath, classifyCodeArtifact, extractCodeArtifactText, getExtractedTextFormat, getStorageMetadata, logAxiosError, logger }) {
+ 	const appConfig = req.config;
+ 	const currentDate = /* @__PURE__ */ new Date();
+@@ -108908,7 +108936,8 @@ async function processCodeOutput({ req, getExpiry, id, name, toolCallId, convers
+ 					codeInterpreterEnabled: true
+ 				});
+ 				onUploadStart();
+-				const _file = await convertImage(req, buffer, "high", `${file_id}${fileExt}`);
++				/** BOS: Bild im Original speichern; nur HEIC/HEIF wandelt LibreChat um (bosSaveOriginalImage). */
++				const _file = await bosSaveOriginalImage(req, buffer, `${file_id}${fileExt}`, getStrategyFunctions, getStorageMetadata) ?? await convertImage(req, buffer, "high", `${file_id}${fileExt}`);
+ 				const filepath = _file.filepath;
+ 				const storageMetadata = getStorageMetadata({
+ 					filepath: _file.filepath,
+@@ -108922,7 +108951,7 @@ async function processCodeOutput({ req, getExpiry, id, name, toolCallId, convers
+ 					file_id,
+ 					filepath: _file.filepath,
+ 					filename: safeName,
+-					type: imageMimeType,
++					type: _file.type ?? imageMimeType,
+ 					user: req.user.id,
+ 					tenantId: req.user.tenantId,
+ 					conversationId,
+@@ -108940,7 +108969,7 @@ async function processCodeOutput({ req, getExpiry, id, name, toolCallId, convers
+ 					executionProfile,
+ 					user: req.user.id,
+ 					tenantId: req.user.tenantId,
+-					type: imageMimeType,
++					type: _file.type ?? imageMimeType,
+ 					createdAt: formattedDate,
+ 					updatedAt: formattedDate,
+ 					source: appConfig.fileStrategy,
+@@ -110584,6 +110613,21 @@ var AttachmentStorageError = class extends Error {
+ 		this.name = "AttachmentStorageError";
+ 	}
+ };
++/** BOS: Bilder liegen im Original vor. Fuer das Modell wie frueher beim Hochladen auf 'high'
++*  verkleinern (kurze Seite 768, lange 2000 Pixel) und nach EXIF ausrichten; kleinere Bilder ohne
++*  Ausrichtung gehen unveraendert. */
++async function bosModelImage(base64, type, endpoint) {
++	const sharp = require("sharp");
++	const buffer = Buffer.from(base64, "base64");
++	const meta = await sharp(buffer).metadata();
++	const longMax = endpoint === librechat_data_provider.EModelEndpoint.anthropic ? 1568 : 2000;
++	const shortSide = Math.min(meta.width ?? 0, meta.height ?? 0);
++	const longSide = Math.max(meta.width ?? 0, meta.height ?? 0);
++	if ((meta.orientation ?? 1) <= 1 && shortSide <= 768 && longSide <= longMax) return { content: base64, type };
++	const { resizeImageBuffer } = require("/app/api/server/services/Files/images/resize.js");
++	const resized = await resizeImageBuffer(buffer, "high", endpoint);
++	return { content: resized.buffer.toString("base64"), type: resized.type ?? type };
++}
+ /** Owns source selection, guarded reads, validation and provider-specific image formatting. */
+ async function encodeAndFormatImages(req, files, params, { getStrategyFunctions, httpClient }, mode) {
+ 	const { provider, onMissingFile, onSentFile } = params;
+@@ -110653,7 +110697,7 @@ async function encodeAndFormatImages(req, files, params, { getStrategyFunctions,
+ 	});
+ 	const limitsProvider = provider === _librechat_agents.Providers.VERTEXAI && effectiveEndpoint === librechat_data_provider.EModelEndpoint.google ? provider : effectiveEndpoint ?? "";
+ 	const vertex = effectiveEndpoint === librechat_data_provider.EModelEndpoint.anthropic && usesVertexAI(req.config?.endpoints?.[librechat_data_provider.EModelEndpoint.anthropic]?.vertexConfig);
+-	for (const [file, imageContent] of formattedImages) {
++	for (const [file, storedContent] of formattedImages) {
+ 		if (missingFiles.has(file)) continue;
+ 		const fileMetadata = {
+ 			type: file.type,
+@@ -110668,12 +110712,19 @@ async function encodeAndFormatImages(req, files, params, { getStrategyFunctions,
+ 			fileMetadata.width = file.width;
+ 		}
+ 		result.files.push(fileMetadata);
+-		if (!imageContent) continue;
+-		const isURL = imageContent.startsWith("http");
++		if (!storedContent) continue;
++		const isURL = storedContent.startsWith("http");
++		let imageContent = storedContent;
+ 		let mediaType = file.type;
++		/** BOS-Patch original-images: gespeichertes Original in ein Format wandeln, das das Modell annimmt. */
++		if (file.height && file.width && !isURL) try {
++			({ content: imageContent, type: mediaType } = await bosModelImage(storedContent, file.type, effectiveEndpoint));
++		} catch (error) {
++			_librechat_data_schemas.logger.warn(`[bosModelImage] ${file.filename}: ${error?.message ?? error}`);
++		}
+ 		if (!isURL) {
+ 			const imageBuffer = Buffer.from(imageContent, "base64");
+-			mediaType = sniffImageMimeType(imageBuffer) ?? file.type;
++			mediaType = sniffImageMimeType(imageBuffer) ?? mediaType;
+ 			const validation = await validateImage(imageBuffer, imageBuffer.length, limitsProvider, configuredFileSizeLimit, {
+ 				endpoint: effectiveEndpoint,
+ 				vertex

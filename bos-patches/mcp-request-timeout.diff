@@ -1,0 +1,37 @@
+--- a/packages/api/dist/index.cjs
++++ b/packages/api/dist/index.cjs
+@@ -96737,6 +96737,15 @@ const SDK_SSE_RETRIES_EXHAUSTED = "Maximum reconnection attempts";
+ *   HTTP/2 manages connection persistence differently.
+ */
+ const SSE_REQUEST_HEADERS = { "Cache-Control": "no-cache" };
++/** BOS-Patch mcp-request-timeout: Der Dispatcher fuer POST hat headersTimeout = Timeout der Verbindung.
++*  Antwortet ein Werkzeug nicht rechtzeitig, scheitert neben der Anfrage (-32001) auch der fetch des
++*  POST; das SDK meldet ihn ueber transport.onerror, und der Neuaufbau der Verbindung schloss alle
++*  parallelen Anfragen desselben Nutzers an diesem Server mit "Connection closed". Diese Fehler
++*  betreffen nur die eine Anfrage und werden in customFetch markiert. */
++function bosIsHeadersTimeout(error) {
++	for (let current = error, depth = 0; current != null && depth < 5; current = current.cause, depth++) if (current.code === "UND_ERR_HEADERS_TIMEOUT" || current.name === "HeadersTimeoutError") return true;
++	return false;
++}
+ /** Fatal initialization evidence cannot become a partial or optional catalog. */
+ function requireToolsSnapshot(snapshot) {
+ 	if (isMCPInitializationError(snapshot.authenticationError)) throw snapshot.authenticationError;
+@@ -97038,6 +97047,7 @@ var MCPConnection = class MCPConnection extends events.EventEmitter {
+ 					* failed `POST`; marking it here is what lets the two be told apart.
+ 					*/
+ 					if (guardStreamableHTTPResponses && isGet) markSseOpenRejection(error);
++					if (!isGet && error != null && typeof error === "object" && bosIsHeadersTimeout(error)) error.bosRequestHeadersTimeout = true;
+ 					throw error;
+ 				});
+ 				if (response.status === 429 && containsToolInvocation(currentInit.body)) {
+@@ -97847,6 +97857,10 @@ var MCPConnection = class MCPConnection extends events.EventEmitter {
+ 			* "Maximum reconnection attempts … exceeded" means the SDK gave up — that one
+ 			* must fall through so our higher-level reconnection takes over.
+ 			*/
++			if (error?.bosRequestHeadersTimeout === true) {
++				_librechat_data_schemas.logger.warn(`${this.getLogPrefix()} A request got no response within ${this.timeout || DEFAULT_TIMEOUT}ms. Only this request fails; the connection stays open for the other requests.`);
++				return;
++			}
+ 			if (rawMessage.startsWith(SDK_SSE_STREAM_DISCONNECTED) || rawMessage.startsWith(SDK_SSE_RECONNECT_FAILED)) {
+ 				_librechat_data_schemas.logger.debug(`${this.getLogPrefix()} SDK SSE stream recovery in progress`);
+ 				return;

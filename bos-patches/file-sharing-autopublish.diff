@@ -1,0 +1,92 @@
+--- a/packages/api/dist/index.cjs
++++ b/packages/api/dist/index.cjs
+@@ -108948,7 +108948,7 @@ async function processCodeOutput({ req, getExpiry, id, name, toolCallId, convers
+ 		const safeName = sanitizeArtifactPath(name);
+ 		if (safeName !== name) logger.warn(`[processCodeOutput] Filename sanitized: "${name}" -> "${safeName}" | conv=${conversationId}`);
+ 		/** BOS-Patch shared-workspace: gleicher Name und gleicher Inhalt wie eine Datei des Chats ergibt keinen neuen Eintrag. */
+-		const bosSame = await bosSameCodeOutput({ buffer, safeName, conversationId, userId: req.user.id, codeEnvRef });
++		const bosSame = publication != null ? null : await bosSameCodeOutput({ buffer, safeName, conversationId, userId: req.user.id, codeEnvRef });
+ 		if (bosSame != null) return { file: Object.assign(bosSame, {
+ 			messageId,
+ 			toolCallId,
+@@ -197668,6 +197668,26 @@ function getAuthorizedRunFileSnapshot({ policy, capabilities, agent, files }) {
+ 	}) ? files : void 0;
+ }
+ /** Coordinates the SDK's execution identities with file grants and host-owned tool contexts. */
++/** BOS-Patch file-sharing-autopublish: Mit fileSharing (endpoints.agents.fileSharing, subagents.shareFiles) bleibt,
++*  was ein Subagent im Code schreibt, privat, bis er publish_artifact aufruft. Mit BOS_FILE_SHARING_AUTOPUBLISH=true wird
++*  am Ende des Subagenten die letzte Fassung jeder Datei veroeffentlicht, die sein Ergebnis beim Namen nennt, und so eine
++*  Datei des Chats fuer alle Agenten, ausser die neueste Datei des Chats unter diesem Namen hat schon denselben Inhalt
++*  (SHA-256). Hilfsdateien, die das Ergebnis nicht nennt, bleiben privat. */
++const BOS_FILE_SHARING_AUTOPUBLISH = process.env.BOS_FILE_SHARING_AUTOPUBLISH === "true";
++async function bosRunOutputKnown(scope, value) {
++	try {
++		const File = require("mongoose").models.File;
++		if (!File || !scope?.conversationId || !scope?.userId) return false;
++		const latest = await File.findOne({
++			conversationId: scope.conversationId,
++			user: scope.userId,
++			filename: value.filename
++		}, { metadata: 1 }).sort({ updatedAt: -1 }).lean();
++		return latest?.metadata?.codeOutput?.sha256 != null && latest.metadata.codeOutput.sha256 === value.sha256;
++	} catch {
++		return false;
++	}
++}
+ function createRunFileSession(deps) {
+ 	let manifest;
+ 	let scope;
+@@ -197838,7 +197858,7 @@ function createRunFileSession(deps) {
+ 		if (!input.resumed && preparations.length > 0) {
+ 			const { actor: { agentId }, files } = preparations[0];
+ 			const catalog = describeRunFiles(files, scope.runId);
+-			messages = [new _librechat_agents_langchain.HumanMessage({ content: `Files shared for this task (read-only inputs):\n${JSON.stringify(catalog)}\nUse list_run_files to discover later publications. Generated outputs remain private until publish_artifact succeeds.` }), ...await deps.encodeMessages(files, agentId)];
++			messages = [new _librechat_agents_langchain.HumanMessage({ content: `Files shared for this task (read-only inputs):\n${JSON.stringify(catalog)}\nUse list_run_files to discover later publications. ${BOS_FILE_SHARING_AUTOPUBLISH ? "Files you write under /mnt/data and name in your final answer become files of the chat when you finish; publish_artifact is not needed. Files you do not name stay private." : "Generated outputs remain private until publish_artifact succeeds."}` }), ...await deps.encodeMessages(files, agentId)];
+ 		}
+ 		return {
+ 			messages,
+@@ -197964,8 +197984,44 @@ function createRunFileSession(deps) {
+ 		});
+ 		return file;
+ 	}
++	/** BOS: Teil des Ergebnisses, der Dateien fuer den Auftraggeber nennt: die Antwort vor dem Abschnitt "How:" und dessen
++	*  Zeile "Reuse:". Steps, Source of figures und Oddities nennen auch Hilfsdateien. */
++	function bosResultNames(text) {
++		const how = text.search(/\n\s*How:\s*\n/);
++		if (how < 0) return text;
++		const reuse = text.slice(how).match(/^\s*-\s*Reuse:.*$/m);
++		return text.slice(0, how) + "\n" + (reuse?.[0] ?? "");
++	}
++	/** BOS: letzte Fassung je Name, die das Ergebnis nennt (Name allein oder mit Pfad, nicht als Teil eines laengeren). */
++	async function bosPublishNamed(input, text) {
++		const named = (name) => new RegExp(`(^|[\\s/\`'"(\\[*])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[\\s\`'")\\],.;:!?*])`).test(text);
++		for (const agentId of input.memberAgentIds) {
++			const context = input.executionContext;
++			const outputs = staged.get(JSON.stringify(actorFor(agentId, context)));
++			if (!outputs) continue;
++			const latest = /* @__PURE__ */ new Map();
++			for (const value of outputs.values()) latest.set(value.filename, value);
++			for (const value of latest.values()) {
++				if (!named(value.filename)) {
++					_librechat_data_schemas.logger.info(`[file-sharing-autopublish] ${value.filename}: not named in the result, stays private`);
++					continue;
++				}
++				try {
++					if (await bosRunOutputKnown(scope, value)) {
++						_librechat_data_schemas.logger.info(`[file-sharing-autopublish] ${value.filename}: same content as the chat file, not published`);
++						continue;
++					}
++					const published = await publish(agentId, context, value.id, [], input.signal);
++					_librechat_data_schemas.logger.info(`[file-sharing-autopublish] ${value.filename}: published as ${published.file_id}`);
++				} catch (error) {
++					_librechat_data_schemas.logger.warn(`[file-sharing-autopublish] ${value.filename}: ${error?.message ?? error}`);
++				}
++			}
++		}
++	}
+ 	async function complete(input, result) {
+ 		if (!manifest) return result;
++		if (BOS_FILE_SHARING_AUTOPUBLISH) await bosPublishNamed(input, bosResultNames(typeof result?.content === "string" ? result.content : JSON.stringify(result?.content ?? "")));
+ 		const actors = input.memberAgentIds.map((agentId) => actorFor(agentId, input.executionContext, "tools"));
+ 		let memberFiles;
+ 		try {

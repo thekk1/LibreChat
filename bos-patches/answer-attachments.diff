@@ -1,0 +1,73 @@
+--- a/api/app/clients/BaseClient.js
++++ b/api/app/clients/BaseClient.js
+@@ -76,6 +76,9 @@ const { getStrategyFunctions } = require('~/server/services/Files/strategies');
+ const runBalance = require('~/server/services/Agents/balance');
+ const db = require('~/models');
+ 
++/** BOS-Patch answer-attachments, siehe bosShownAttachments.js. */
++const { bosShownAttachments } = require('./bosShownAttachments');
++
+ const mergeUserSubmittedPaths = (...pathLists) => [
+   ...new Set(
+     pathLists
+@@ -1225,7 +1228,9 @@ class BaseClient {
+     }
+ 
+     if (this.artifactPromises) {
+-      responseMessage.attachments = (await Promise.all(this.artifactPromises)).filter((a) => a);
++      responseMessage.attachments = bosShownAttachments(
++        (await Promise.all(this.artifactPromises)).filter((a) => a),
++      );
+     }
+ 
+     if (this.options.attachments) {
+new file mode 100644
+--- /dev/null
++++ b/api/app/clients/bosShownAttachments.js
+@@ -0,0 +1,21 @@
++/** BOS-Patch answer-attachments: Jeder Codelauf, der eine Datei neu schreibt, und jedes Bild, das read_file
++ *  liest, wird ein Anhang der Antwort. Von Dateien gleichen Namens bleibt nur die letzte Fassung; Bilder aus
++ *  read_file (Name <Datei-ID>-read_file_img_<ID>) entfallen, die gelesene Datei liegt schon im Chat. Die
++ *  Eintraege in files bleiben, {{file:<Name>}} findet weiter die neueste. Genutzt von BaseClient.js (Antwort
++ *  ohne Pause) und resume.js (Antwort nach einer Rueckfrage). */
++const bosShownAttachments = (attachments) => {
++  const lastByName = new Map();
++  attachments.forEach((attachment, index) => {
++    if (typeof attachment?.filename === 'string') {
++      lastByName.set(attachment.filename, index);
++    }
++  });
++  return attachments.filter((attachment, index) => {
++    if (typeof attachment?.filename !== 'string') {
++      return true;
++    }
++    return !attachment.filename.includes('read_file_img_') && lastByName.get(attachment.filename) === index;
++  });
++};
++
++module.exports = { bosShownAttachments };
+--- a/api/server/controllers/agents/resume.js
++++ b/api/server/controllers/agents/resume.js
+@@ -40,7 +40,7 @@ const {
+   isContentFilterError,
+   preflightResumeContent,
+   restoreSubagentContent,
+-  resolveResumedArtifacts,
++  resolveResumedArtifacts: resolveAllResumedArtifacts,
+   publishHeldArtifacts,
+   reportLocatorTraversalFailure,
+   getResumeProvenance,
+@@ -150,6 +150,13 @@ const {
+   negotiateExistingGenerationProtocol,
+ } = require('./protocol');
+ const { promoteUnappliedSteers } = require('./promotion');
++const { bosShownAttachments } = require('~/app/clients/bosShownAttachments');
++
++/** BOS-Patch answer-attachments: wie BaseClient.js, siehe bosShownAttachments.js. */
++const resolveResumedArtifacts = async (params) => {
++  const { attachments, ...rest } = await resolveAllResumedArtifacts(params);
++  return { ...rest, attachments: bosShownAttachments(attachments) };
++};
+ 
+ function sendGenerationJson(res, status, body, generationProtocolVersion) {
+   if (typeof res.set === 'function') {

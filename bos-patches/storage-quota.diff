@@ -1,0 +1,43 @@
+--- a/api/server/routes/files/index.js
++++ b/api/server/routes/files/index.js
+@@ -15,6 +15,8 @@ const {
+ const { createOpenIDSessionTokenProvider } = require('~/server/services/OpenIDSessionRefresh');
+ const { avatar: agentAvatarRouter } = require('~/server/routes/agents/v1');
+ const { createMulterInstance } = require('./multer');
++/** BOS: Speichergrenze je Benutzer (patches/storage-quota/bosStorageQuota.cjs) */
++const { uploadGate: bosStorageQuotaGate } = require('/app/packages/data-schemas/dist/bosStorageQuota.cjs');
+ 
+ const files = require('./files');
+ const images = require('./images');
+@@ -61,12 +63,19 @@ const initialize = async () => {
+     });
+   });
+ 
+-  router.post('/', upload.single('file'), rejectNonStringUploadFields, restoreTenantContextFromReq);
++  router.post(
++    '/',
++    upload.single('file'),
++    rejectNonStringUploadFields,
++    restoreTenantContextFromReq,
++    bosStorageQuotaGate,
++  );
+   router.post(
+     '/images',
+     upload.single('file'),
+     rejectNonStringUploadFields,
+     restoreTenantContextFromReq,
++    bosStorageQuotaGate,
+   );
+   router.post(
+     '/images/avatar',
+--- a/packages/data-schemas/dist/index.cjs
++++ b/packages/data-schemas/dist/index.cjs
+@@ -41166,6 +41166,8 @@ function createRoleModel(mongoose) {
+ //#region src/models/file.ts
+ function createFileModel(mongoose) {
+ 	applyTenantIsolation(file);
++	/** BOS: Speichergrenze je Benutzer (patches/storage-quota/bosStorageQuota.cjs) */
++	require("./bosStorageQuota.cjs").attach(file);
+ 	return mongoose.models.File || mongoose.model("File", file);
+ }
+ //#endregion
