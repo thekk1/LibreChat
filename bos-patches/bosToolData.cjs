@@ -549,13 +549,33 @@ function shownColumns(set) {
 	});
 	return keep.length > 0 ? keep : set.columns;
 }
+const ISO_TIME = /^(\d{4})-(\d\d)-(\d\d)(?:[T ](\d\d):(\d\d)(?::\d\d(?:\.\d+)?)?(Z|[+-]\d\d:?\d\d)?)?$/;
+const BERLIN = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+/** Ein Wert, der ganz aus einem ISO-Datum besteht, als TT.MM.JJJJ [HH:MM] in deutscher Zeit; sonst unveraendert. */
+function readableTime(text) {
+	const [, year, month, day, hour, minute, zone] = text.match(ISO_TIME) ?? [];
+	if (year === void 0) return text;
+	if (zone === void 0) return `${day}.${month}.${year}${hour === void 0 ? "" : ` ${hour}:${minute}`}`;
+	const time = new Date(text.replace(" ", "T").replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
+	return Number.isNaN(time.getTime()) ? text : BERLIN.format(time).replace(",", "");
+}
+/** Kopf der Tabelle fuer den Benutzer; andere Spalten behalten ihren Namen. */
+const HEADINGS = new Map(Object.entries({
+	date: "Datum", subject: "Betreff", from: "Von", to: "An", start: "Beginn", end: "Ende", title: "Titel", name: "Name",
+	path: "Pfad", folder: "Ordner", location: "Ort", created: "Erstellt", created_at: "Erstellt",
+	updated: "Geändert", updated_at: "Geändert", modified: "Geändert"
+}));
+/** Kennungen von Mails und Terminen gelten nur fuer die Werkzeuge; der Benutzer kann damit nichts oeffnen. */
+const isInternalId = (set, name) => /_mcp_exchange\b/.test(String(set.source ?? "")) && (name === "id" || name === "thread");
 function formatRows(set, wanted) {
-	const columns = wanted.length > 0 ? wanted : shownColumns(set);
-	if (columns.length === 1) return set.rows.map((row) => linked(set, columns[0], row, cellText(row[columns[0]]))).join(", ");
+	const chosen = wanted.length > 0 ? wanted : shownColumns(set);
+	const readable = chosen.filter((name) => !isInternalId(set, name));
+	const columns = readable.length > 0 ? readable : chosen;
+	if (columns.length === 1) return set.rows.map((row) => linked(set, columns[0], row, readableTime(cellText(row[columns[0]])))).join(", ");
 	// Langtext (Auszuege, Beschreibungen) macht die Tabelle im Chat unlesbar breit; Code bekommt ihn ganz.
 	const shown = (text) => text.length > MAX_SHOWN_CELL ? `${text.slice(0, MAX_SHOWN_CELL).trimEnd()} …` : text;
-	const escape = (value) => shown(cellText(value).replace(/\s*\n\s*/g, " ")).replace(/\|/g, "\\|");
-	return [`| ${columns.join(" | ")} |`, `|${columns.map(() => "---").join("|")}|`, ...set.rows.map((row) => `| ${columns.map((name) => linked(set, name, row, escape(row[name]))).join(" | ")} |`)].join("\n");
+	const escape = (value) => shown(readableTime(cellText(value).replace(/\s*\n\s*/g, " "))).replace(/\|/g, "\\|");
+	return [`| ${columns.map((name) => HEADINGS.get(name) ?? name).join(" | ")} |`, `|${columns.map(() => "---").join("|")}|`, ...set.rows.map((row) => `| ${columns.map((name) => linked(set, name, row, escape(row[name]))).join(" | ")} |`)].join("\n");
 }
 /** Setzt Verweise ein. Nur Daten desselben Nutzers und Chats sind erreichbar. */
 /** Lange Listen gehoeren in ein Artefakt, nicht in den Chatverlauf. */
