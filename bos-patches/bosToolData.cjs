@@ -90,10 +90,10 @@ function columnsOf(rows) {
 	return columns.slice(0, MAX_COLUMNS);
 }
 /** Findet ohne Feldnamen: Listen, Zuordnungen Schluessel -> Objekt, Listen in verschachtelten Objekten. */
-function jsonLists(value, path, depth, found) {
+function jsonLists(value, path, depth, found, min = MIN_ROWS) {
 	if (depth > 4 || value === null || typeof value !== "object") return;
 	if (Array.isArray(value)) {
-		if (value.length >= MIN_ROWS) found.push({ field: path || "list", rows: value.map(flattenRow) });
+		if (value.length >= min) found.push({ field: path || "list", rows: value.map(flattenRow) });
 		return;
 	}
 	const entries = Object.entries(value);
@@ -104,7 +104,7 @@ function jsonLists(value, path, depth, found) {
 		});
 		return;
 	}
-	for (const [name, entry] of entries) jsonLists(entry, path ? `${path}.${name}` : name, depth + 1, found);
+	for (const [name, entry] of entries) jsonLists(entry, path ? `${path}.${name}` : name, depth + 1, found, min);
 }
 const PIPE_ROW = /^\s*\|.*\|\s*$/;
 const SEPARATOR_ROW = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
@@ -247,11 +247,11 @@ function shortArgs(args) {
 	}
 	return parts.join(" ").slice(0, 220);
 }
-function extract(message, args) {
+function extract(message, args, min = MIN_ROWS) {
 	const text = messageText(message);
 	const data = parseJson(text);
 	const lists = [];
-	if (data !== void 0) jsonLists(data, "", 0, lists);
+	if (data !== void 0) jsonLists(data, "", 0, lists, min);
 	else lists.push(...textLists(text));
 	return lists.map((list) => {
 		const columns = columnsOf(list.rows).filter((name) => !list.hidden?.includes(name));
@@ -264,13 +264,15 @@ function extract(message, args) {
 			rows: list.rows,
 			note: totalNote(data, list.rows.length),
 			pages: pageKey(message.name, list.field, args),
+			paged: isPaged(args),
 			total: totalOf(data)
 		};
 	});
 }
+const isPaged = (args) => args !== null && typeof args === "object" && PAGE_ARGS.some((name) => name in args);
 /** Seiten derselben Abfrage (gleiches Werkzeug und gleiche Argumente bis auf page, offset, ...). */
 function pageKey(tool, field, args) {
-	if (args === null || typeof args !== "object" || !PAGE_ARGS.some((name) => name in args)) return null;
+	if (args === null || typeof args !== "object") return null;
 	const rest = Object.entries(args).filter(([name]) => !PAGE_ARGS.includes(name)).sort(([a], [b]) => a.localeCompare(b));
 	return JSON.stringify([tool ?? "tool", field, rest]);
 }
@@ -295,10 +297,11 @@ function mergePages(sets) {
 		}
 		groups.get(set.pages).push(set);
 	}
-	return out.map((entry) => {
+	return out.flatMap((entry) => {
 		if (typeof entry !== "string") return entry;
 		const pages = groups.get(entry);
-		if (pages.length === 1) return pages[0];
+		// Die erste Seite kommt oft ohne offset; ganz ohne Seitenangabe sind es getrennte Abfragen.
+		if (pages.length === 1 || !pages.some((page) => page.paged)) return pages;
 		const seen = /* @__PURE__ */ new Set();
 		const rows = [];
 		for (const page of pages) for (const row of page.rows) {
@@ -465,8 +468,11 @@ async function collect({ content, messages, user, conversationId }) {
 	for (const message of messages) {
 		if (message._getType() === "ai") for (const call of message.tool_calls ?? []) argsByCall.set(call.id, call.args);
 		if (message._getType() !== "tool") continue;
-		for (const set of extract(message, argsByCall.get(message.tool_call_id))) sets.set(set.id, set);
+		for (const set of extract(message, argsByCall.get(message.tool_call_id), 1)) sets.set(set.id, set);
 	}
+	// Eine kurze Liste bleibt im Text, ausser sie ist eine Seite einer langen (meist die letzte).
+	const long = new Set([...sets.values()].filter((set) => set.rows.length >= MIN_ROWS).map((set) => set.pages));
+	for (const [id, set] of sets) if (set.rows.length < MIN_ROWS && (set.pages === null || !long.has(set.pages))) sets.delete(id);
 	if (sets.size === 0) return content;
 	const col = collection();
 	await indexReady;
